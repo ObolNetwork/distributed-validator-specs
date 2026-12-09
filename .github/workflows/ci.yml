@@ -24,10 +24,10 @@ jobs:
         python-version: ["3.12", "3.13"]
     steps:
       - name: Checkout leanSpec
-        uses: actions/checkout@v4
+        uses: actions/checkout@v4.4.0
       
       - name: Install uv and Python ${{ matrix.python-version }}
-        uses: astral-sh/setup-uv@v4
+        uses: astral-sh/setup-uv@v4.2.0
         with:
           enable-cache: true
           cache-dependency-glob: "pyproject.toml"
@@ -46,10 +46,10 @@ jobs:
         python-version: ["3.12", "3.13"]
     steps:
       - name: Checkout leanSpec
-        uses: actions/checkout@v4
+        uses: actions/checkout@v4.4.0
       
       - name: Install uv and Python ${{ matrix.python-version }}
-        uses: astral-sh/setup-uv@v4
+        uses: astral-sh/setup-uv@v4.2.0
         with:
           enable-cache: true
           cache-dependency-glob: "pyproject.toml"
