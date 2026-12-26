@@ -1,0 +1,292 @@
+# Post-Quantum Threshold Signing Profile (Draft)
+
+This document specifies how a distributed validator signs with threshold leanXMSS shares: what the DV middleware, the
+validator client (VC) and the share's signer each do, and the rules that keep a leaf from ever signing two messages.
+
+**Status: draft.** Nothing here is in a Charon release. Charon's development branch implements attestations in this
+format, through an unreleased tlxmss branch. Formats and values may change until a public devnet runs them. Profile
+identifier: `dv-prawns-v0`.
+
+Scope:
+
+- The roles, and why threshold coordination sits in the DV middleware
+- Keys, the cluster lock pins and the leaf layout
+- Round-1 instances, contexts and quorums
+- Commitment proofs
+- The VC to middleware surface, and the partial signature format
+- Signer rules: phase 1, phase 2, the leaf record, restarts and interchange
+- One-offs in a cluster
+
+Out of scope:
+
+- The leanXMSS scheme itself, and the threshold construction (PRAWNS).
+- The keystore format: the threshold keystore ERC draft, an ERC-8519 keystore with scheme
+  `leanxmss-threshold-prawns-v0`.
+- The signer request types. These are the upstream remote-signing API types `PQ_THRESHOLD_RESERVE` and
+  `PQ_THRESHOLD_SIGN` (proposed), which carry the two phases for any threshold signer. This profile says how a
+  distributed validator fills them.
+
+## Terms and Notation
+
+- `n`, `t`: operators and threshold (3-of-4 is the reference shape)
+- `index`: an operator's 0-based share index; Charon's `share_idx` is `index + 1`
+- Quorum `J`: a set of `t` operators, written as a bitmask with bit `index` set per member (`uint16`)
+- Leaf `e`: a one-time key of the leanXMSS tree, `0 ≤ e < 2^32`
+- `ρ`: the combined round-1 randomness for a leaf, 20 bytes
+- `c_e`: the leaf's 20-byte commitment to its randomness, held in the public cache
+- `K`: the number of QBFT rounds that carry round-1 shares; attempts are `0 … K`, where 0 is the post-decision round
+
+## leanXMSS Format
+
+| Item | Value |
+|---|---|
+| Public key | 40 bytes, `P ‖ root` (20-byte public parameter, then 20-byte Merkle root) |
+| Signature | 2,264 bytes: `e ‖ R ‖ 80 chain values ‖ 32 siblings`, where `e` is the leaf index, 4 bytes big-endian |
+| Message | 40 bytes: the 32-byte SSZ signing root followed by 8 zero bytes |
+| Context | `leanXMSS:160-v1` followed by 3 zero bytes |
+| Parameters | `N = 20`, `V = 80`, `W = 4`, target sum 160, `H = 32` (ethereum/lean-xmss `3b90ffe`, leanVM `bindings-v0.26.0`) |
+| Threshold sizes | 20-byte round-1 shares, `ρ` and chain values |
+
+## Roles
+
+```
+                      beacon API, selections, partials
+ signer ◀── typed ──▶ validator client ◀──────────────────▶ DV middleware ◀── QBFT, shares, partials ──▶ peers
+        reserve/sign                       duty data + header                │
+                                                                              └──▶ beacon node
+```
+
+| | DV middleware | VC | Signer |
+|---|---|---|---|
+| Holds | the cluster lock, the public cache, round-1 shares in memory while a duty is in flight | nothing secret if it uses a remote signer | the share, the VRF seed, the leaf record, slashing protection |
+| Decides | duty data (QBFT), leaf allocation, which quorums to use | when to call, what to forward | whether to sign |
+| Checks | partials, the combined signature | the duty-data root against the header | root, domain, slot, target, leaf, commitment proof, record, slashing history |
+| Talks to | its VC, its peers, the beacon node | the middleware and its signer | its VC only |
+
+**Why coordination sits in the middleware.** Agreement, leaf allocation, quorum choice and combining are cluster
+concerns. The signer only runs the two phases any threshold share must run, and checks everything it is given. This
+keeps the signer small, and it means no key holder listens on the internet: neither the signer nor the VC that calls
+it. The signer answers only its local VC. The middleware never calls the signer, and the signer never calls the
+middleware.
+
+**One operator, one fault.** An operator's middleware, VC and signer count as one unit. The signer trusts its own
+middleware for the decided duty data, and for nothing else. It checks `ρ` against a proven commitment, refuses a
+second message at a used leaf, and recomputes the attestation leaf. A faulty middleware can make its own operator miss
+duties. It can't make the cluster sign two messages at one leaf: the other operators' records and QBFT stop that.
+
+## Keys and the Cluster Lock
+
+Each operator holds a threshold keystore for each validator. The lock records, per distributed validator:
+`xmss_pubkey`, `t`, `n`, `leaves`, `layout`, `anchor_epoch`, `vrf_root`, `vrf_slots` and `cache_root`. Every node
+signs the lock. `cache_root` is the SSZ `hash_tree_root` of the public cache, which every operator validates in full
+at the key ceremony.
+
+At import the signer (or the VC, if it holds the share) MUST:
+
+1. take the expected lock hash from the operator's configuration, never from the files or the import request alone,
+   and refuse any other lock;
+2. verify every node's signature over the lock, and refuse a lock not signed by every node unless the operator
+   configured dealer mode explicitly;
+3. refuse a keystore whose `pubkey`, `threshold`, `operators`, `leaves`, `layout`, `vrf` or `cache.hash_tree_root`
+   differs from the lock, or whose `index` doesn't match its seat in the roster;
+4. open the share without the cache, taking commitments by proof only.
+
+## Leaf Layout `orbit-v0`
+
+| Leaves | Use | On the duty path |
+|---|---|---|
+| 0, 1, 2 | proof of possession, deposit binding, exit (the default one-off allocation) | never |
+| 3 … 15 | spare one-off leaves | never |
+| `2^24 + (e − anchor_epoch)` | attestation of target epoch `e` | yes |
+| `2^30 + k·2^16 + counter` | counter classes (proposer, preferences, PTC) | disabled until the cluster has a certified allocation history |
+
+- A key signs an epoch's leaf only in epochs where it is in the attesting set. Unused epochs cost leaves, not safety.
+- The VC and the signer compute the attestation leaf themselves, and refuse any other, from anywhere.
+- Alert at 80% of the window.
+
+## Round-1 Instances and Contexts
+
+A round-1 instance is (instance type, slot). For each instance, attempt `r ∈ {0 … K}`, and each quorum `J` that
+contains the operator:
+
+```
+context(slot, r) = SHA-256( "threshold-leanxmss/v1"     # 21 ASCII bytes
+                          ‖ pubkey                     # the 40-byte group key
+                          ‖ u8(type code)              # 1 = ATTESTATION
+                          ‖ u64le(slot)
+                          ‖ u32le(r) )
+share(e, J, r)   = round-1 share at leaf e, quorum J, context(slot, r)    # 20 bytes
+```
+
+- `K = 3` for `ATTESTATION`, so 4 attempts. Attempt `r ≥ 1` belongs to QBFT round `r`. Attempt 0 is used after a
+  decision, with a decision certificate.
+- The signer derives every context itself. The middleware never sends one.
+- The tag is the upstream one. Charon's development branch still uses an earlier tag, `eth-dv/prawns/round1/v1`, and
+  moves to this one with the next vector set.
+
+## Quorums
+
+- At 3-of-4 each operator is in 3 quorums. Canonical order is ascending bitmask: operator 0 has 7, 11, 13; operator 1
+  has 7, 11, 14; operator 2 has 7, 13, 14; operator 3 has 11, 13, 14.
+- Round-1 shares are concatenated in canonical order.
+- At signing time the middleware lists every quorum that contains the operator, in its own preference order. The VC
+  asks the signer for all of them at once, and sends the blocks in that order.
+- The middleware combines the first complete quorum and verifies the result as a normal leanXMSS signature.
+
+## Commitment Proofs
+
+The signer must check `ρ` against `c_e` before phase 2. The full cache is about 81 MB for an eight-week key and 1.5 GB
+for three years, which no VC or signer should need. So the middleware returns each leaf's commitment with an SSZ
+proof against `cache_root`.
+
+The check for leaf `e` (the threshold keystore's cache format is normative):
+
+1. From `leaves`, compute the total leaf count `L` and the 0-based position `k` of `e` across the concatenated
+   ranges. Refuse a leaf outside the ranges.
+2. `node = SHA-256(rows_root ‖ c_e zero-padded to 32 bytes)`.
+3. Hash up through exactly `d = ⌈log2 L⌉` branch nodes, bottom-up, using bit `i` of `k` for the side. Continue with
+   the zero-subtree roots of heights `d … 31`, mix in `L`, then compute `SHA-256(header root ‖ node)`. The header root
+   comes from trusted fields: scheme, parameter set, ranges, `P` and the root.
+4. The result MUST equal `cache.hash_tree_root`. Refuse a wrong branch length or a malformed node.
+
+A proof is `52 + 32d` bytes: 532 bytes for an eight-week `orbit-v0` key (`d = 15`). The signer takes it as the
+upstream witness type `leanxmss_threshold_commitment`: `c_e ‖ rows_root ‖ branch`.
+
+- A verified commitment stays fixed for its leaf.
+- An unsolicited proof grants nothing. A missing proof only delays phase 2 (`WITNESS_REQUIRED`, nothing burned).
+- Proofs never travel in headers.
+- A signer that can hold the whole cache, such as a TEE signer, may instead verify the full cache once at import and
+  seal all commitments (about 6.2 MB for three years).
+
+## VC to Middleware Surface
+
+The middleware serves the VC on a local listener only: a loopback address or a unix socket. Every other beacon-API
+route passes through as usual.
+
+**Selections.** At slot 20 of epoch E, the VC reserves every duty of E + 1 with its signer, then posts the round-1
+shares:
+
+```
+POST /eth/v1/validator/distributed_validator_selections
+[{"validator_index":"1234","duty":"ATTESTATION","slot":"1205763","leaf_index":"16777313",
+  "randomness_shares":["0x<60 B, r=0>","0x<60 B, r=1>","0x<60 B, r=2>","0x<60 B, r=3>"]}]
+```
+
+One result per entry, matched by `validator_index` and `leaf_index`:
+
+```
+{"validator_index":"1234","leaf_index":"16777313",
+ "commitment":"0x<20 B>","proof":{"rows_root":"0x<32 B>","branch":["0x<32 B>", "…"]}}
+```
+
+**Decided data.** `GET /eth/v1/validator/attestation_data` returns the standard body plus one header:
+
+```
+Eth-DV-Selections: {"signing_root":"0x<40 B>","selections":[{"validator_index":"1234","leaf_index":"16777313","rho":"0x<20 B>","quorums":["13","7","11"]}]}
+```
+
+The VC recomputes the signing root from the body, and treats the whole header as no selection if it differs.
+
+**Partials.** The VC submits the signer's phase-2 blocks in the `signature` field of
+`POST /eth/v2/beacon/pool/attestations`, as a `PQ_PARTIAL_V1`. This is 2,264 bytes, the size of a leanXMSS
+signature:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | `FF FF FF FF` (leaf `2^32 − 1`, which no key holds) |
+| 4 | 4 | ASCII `PQDV` |
+| 8 | 1 | version `1` |
+| 9 | 1 | operator `index` |
+| 10 | 1 | `q`, the quorum blocks (≥ 1) |
+| 11 | 1 | `m`, the chains phase 2 opens |
+| 12 | 4 | leaf index, little-endian |
+| 16 | `q × (2 + 20m)` | per `J`: bitmask `u16le`, then 20 bytes per opened chain, ascending chain index |
+| rest | — | zero |
+
+If the blocks don't fit in one partial, the VC sends the rest in supplementary partials right after.
+
+## Filling the Upstream Signer Types
+
+| Upstream field | Filled from |
+|---|---|
+| `PQ_THRESHOLD_RESERVE` entry `instance_type`, `validator_index`, `slot` | the duty |
+| entry `leaf` | the `orbit-v0` formula, computed by the VC |
+| entry `attempts` | `[0, 1, 2, 3]`, or `[0]` for a round-0 refetch |
+| reserve `shares` | posted as `randomness_shares`, one string per attempt |
+| `PQ_THRESHOLD_SIGN` `request` | the typed request built from the body the middleware served |
+| `leaf`, `rho`, `quorums` | the `Eth-DV-Selections` entry |
+| `witness` | `commitment` and `proof` from the selections result |
+| response `blocks` | packed into `PQ_PARTIAL_V1` in the same order |
+
+## Signer Rules
+
+These bind whichever component holds the share: the VC, or a remote signer it calls with the upstream types. Where
+this page and the upstream remote-signing API restate the same rule (the round-1 context, the order of the phase-2
+checks), the upstream text is normative and this page adds only the DV-specific values.
+
+**Before phase 1:**
+
+1. The record is ready at its recovery level.
+2. The leaf is in `leaves`, equals the layout formula, and is free in its record, or already bound to this same
+   instance.
+3. The leaf isn't bound to another instance.
+4. `epoch(slot) ≤` trusted clock epoch `+ 1`, and the target is above the boot fence.
+5. Bind leaf → instance durably (fsync), then compute.
+
+Phase 1 needs no commitment.
+
+**Before phase 2, in order:**
+
+1. The leaf equals the bound leaf.
+2. The signing root is recomputed from the typed request, the slot and target match the instance, and slashing
+   protection passes.
+3. `c_e` has a verified proof, and `ρ` matches it.
+4. The leaf is free, or used with this same root (a retry, or a further quorum).
+5. Every listed `J` has `t` members, including this operator.
+6. Record (leaf, root, randomizer), mark the leaf used, and fsync the file and its directory. Only then compute.
+
+Two overlapping calls for one leaf: exactly one root wins. On any refusal the VC submits nothing for the duty and the
+leaf stays bound.
+
+**Leaf record.** There is one record per layout partition: a base `b`, then a window `b … b + 63` with a used bit,
+root and randomizer per leaf, then the last (leaf, root). Leaves below the base are closed. A used leaf may re-open
+only for its own root. Slashing protection is separate from the record, and both must pass. The keystore, its record
+and its slashing history move together. At most one instance per share is ever live.
+
+**Restart levels.**
+
+| Level | When | Attestation leaves |
+|---|---|---|
+| 0 | record intact, no restore marked, rollback of the signer's own storage ruled out | resume at once |
+| 1 | restore marked, an EIP-8559 import, or a signer that can't rule out rollback (such as a TEE on host disk) | boot fence |
+| 2 | record lost | boot fence |
+
+Boot fence: with `C` the epoch of the trusted clock's upper bound at boot, the first permitted target is `C + 3`. No
+chain or finality input. A middleware restart needs no VC action. A VC restart while a remote signer keeps running is
+not a signer start.
+
+**Interchange.** Records move as EIP-8559 files (format version `6`, `used_leaf_ranges` per key), with the signer
+stopped.
+- An export covers every closed leaf, every used leaf of the window, every pending binding, and whole partitions
+  that are exhausted or fenced.
+- An import is a union, never a replacement, and puts the signer at level 1.
+- There is one file per share, named per share. `pubkey` is the group key at every operator, so another operator's
+  file in place of your own can miss leaves your share used.
+
+## One-Offs in a Cluster
+
+The proof of possession, the deposit binding and the exit are signed in a short cluster ceremony, or offline, never
+on the duty path. Their `ρ` is formed at key generation, because a one-off leaf's message is fixed by its kind. Cold
+signing is then a single pass. Each ceremony writes an EIP-8559 file per share covering the leaves it signed. The
+deposit binding and the exit have no consensus-layer consumer yet, so tools treat them as conditional.
+
+## Conformance Vectors (To Come)
+
+`test_vectors/pq-threshold/`, at the leanXMSS pin above:
+- context bytes;
+- shares per (leaf, `J`, context);
+- phase-2 outputs per (leaf, root, `J`, `ρ`);
+- `PQ_PARTIAL_V1` for `q = 1, 2, 3`;
+- selections request and result JSON, with good and altered proofs;
+- the header;
+- upstream reserve and sign request and response pairs.
