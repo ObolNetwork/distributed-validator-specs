@@ -121,8 +121,7 @@ share(e, J, r)   = round-1 share at leaf e, quorum J, context(slot, r)    # 20 b
 - `K = 3` for `ATTESTATION`, so 4 attempts. Attempt `r ≥ 1` belongs to QBFT round `r`. Attempt 0 is used after a
   decision, with a decision certificate.
 - The signer derives every context itself. The middleware never sends one.
-- The tag is the upstream one. Charon's development branch still uses an earlier tag, `eth-dv/prawns/round1/v1`, and
-  moves to this one with the next vector set.
+- The tag is the upstream one, `threshold-leanxmss/v1`. Charon's development branch uses it.
 
 ## Quorums
 
