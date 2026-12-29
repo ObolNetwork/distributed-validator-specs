@@ -14,7 +14,7 @@ Scope:
 - Round-1 instances, contexts and quorums
 - Commitment proofs
 - The VC to middleware surface, and the partial signature format
-- Signer rules: phase 1, phase 2, the leaf record, restarts and interchange
+- Signer requirements: activation, one live history, recovery, reservation, phase 2, persistence
 - One-offs in a cluster
 
 Out of scope:
@@ -34,7 +34,7 @@ Out of scope:
 - Leaf `e`: a one-time key of the leanXMSS tree, `0 ≤ e < 2^32`
 - `ρ`: the combined round-1 randomness for a leaf, 20 bytes
 - `c_e`: the leaf's 20-byte commitment to its randomness, held in the public cache
-- `K`: the number of QBFT rounds that carry round-1 shares; attempts are `0 … K`, where 0 is the post-decision round
+- `K`: the number of QBFT rounds that carry round-1 shares; attempts are `1 … K`, one per QBFT round
 
 ## leanXMSS Format
 
@@ -114,8 +114,8 @@ releases nothing.
 
 ## Round-1 Instances and Contexts
 
-A round-1 instance is (instance type, slot). For each instance, attempt `r ∈ {0 … K}`, and each quorum `J` that
-contains the operator:
+A round-1 instance is (instance type, slot). For each instance, attempt `r ∈ {1 … K}` (the QBFT round), and each
+quorum `J` that contains the operator:
 
 ```
 context(slot, r) = SHA-256( "threshold-leanxmss/v1"     # 21 ASCII bytes
@@ -126,8 +126,7 @@ context(slot, r) = SHA-256( "threshold-leanxmss/v1"     # 21 ASCII bytes
 share(e, J, r)   = round-1 share at leaf e, quorum J, context(slot, r)    # 20 bytes
 ```
 
-- `K = 3` for `ATTESTATION`, so 4 attempts. Attempt `r ≥ 1` belongs to QBFT round `r`. Attempt 0 is used after a
-  decision, with a decision certificate.
+- `K = 3` for `ATTESTATION`, so 3 attempts, one per QBFT round. There is no post-decision attempt.
 - The signer derives every context itself. The middleware never sends one.
 - The tag is the upstream one, `threshold-leanxmss/v1`. Charon's development branch uses it.
 
@@ -167,8 +166,10 @@ upstream witness type `leanxmss_threshold_commitment`: `c_e ‖ rows_root ‖ br
 
 ## VC to Middleware Surface
 
-The middleware serves the VC on a local listener only: a loopback address or a unix socket. Every other beacon-API
-route passes through as usual.
+The middleware serves these routes on its normal validator API, which only its VC reaches. Every response to them
+carries `Cache-Control: no-store`. The middleware answers the VC's validator and duty lookups for the cluster's keys
+itself: the cluster's validators only, and no duty class it can't run as a distributed validator. Every other
+beacon-API route passes through as usual.
 
 **Selections.** At slot 20 of epoch E, the VC reserves every duty of E + 1 with its signer, then posts the round-1
 shares:
@@ -176,8 +177,12 @@ shares:
 ```
 POST /eth/v1/validator/distributed_validator_selections
 [{"validator_index":"1234","duty":"ATTESTATION","slot":"1205763","leaf_index":"16777313",
-  "randomness_shares":["0x<60 B, r=0>","0x<60 B, r=1>","0x<60 B, r=2>","0x<60 B, r=3>"]}]
+  "randomness_shares":["0x<60 B, r=1>","0x<60 B, r=2>","0x<60 B, r=3>"]}]
 ```
+
+`randomness_shares` has exactly `K` entries, attempt `r` at index `r − 1`. An identical repeat of an entry is
+accepted at any time, before or after the decision, and returns the proof: that is how a VC refetches a missing
+proof (at most twice per leaf). After the decision no new shares are taken.
 
 One result per entry, matched by `validator_index` and `leaf_index`:
 
@@ -192,7 +197,10 @@ One result per entry, matched by `validator_index` and `leaf_index`:
 Eth-DV-Selections: {"signing_root":"0x<40 B>","selections":[{"validator_index":"1234","leaf_index":"16777313","rho":"0x<20 B>","quorums":["13","7","11"]}]}
 ```
 
-The VC recomputes the signing root from the body, and treats the whole header as no selection if it differs.
+The VC recomputes the signing root from the body, and treats the whole header as no selection if it differs. The
+middleware forms `rho` from the decided COMMITs, and from matching COMMITs outside the decision certificate during a
+short bounded wait. A validator still without `rho` is left out of `selections`; its duty is missed and the VC posts
+nothing.
 
 **Partials.** The VC submits the signer's phase-2 blocks in the `signature` field of
 `POST /eth/v2/beacon/pool/attestations`, as a `PQ_PARTIAL_V1`. This is 2,264 bytes, the size of a leanXMSS
@@ -225,60 +233,47 @@ If the blocks don't fit in one partial, the VC sends the rest in supplementary p
 | `witness` | `commitment` and `proof` from the selections result |
 | response `blocks` | packed into `PQ_PARTIAL_V1` in the same order |
 
-## Signer Rules
+## Signer Requirements
 
 These bind whichever component holds the share: the VC, or a remote signer it calls with the upstream types. Where
 this page and the upstream remote-signing API restate the same rule (the round-1 context, the order of the phase-2
-checks), the upstream text is normative and this page adds only the DV-specific values.
+checks), the upstream text is normative and this page adds only the DV-specific values. A signer MUST:
 
-**Before phase 1:**
+1. **Activate only approved shares.** Load only keystores its operator's key generation published after the lock was
+   agreed, or an import verified against a lock signed by every node. Enforce the network and signing domain, the
+   threshold shape, the operator index, the key, its ranges, the layout, the anchor epoch and the keystore's
+   `cache.hash_tree_root`. Check the decrypted share. Accept no pin from a caller.
+2. **Own one live history per share.** Keep the share and its records out of the middleware's reach. Run at most one
+   live copy of a share, and establish that any previous writer has stopped before taking over. Refuse raw-root
+   requests and duty classes the profile doesn't enable. The keystore, its leaf record and its slashing history move
+   together.
+3. **Recover before either phase.** Unless it can establish continuity of all its state and exclusive ownership,
+   every start is a recovery; file integrity, a lock file or a missing restore marker don't establish freshness.
+   Never re-initialise a lost history. In recovery, with `C` from a fresh trusted upper time bound at boot and `L`
+   from a fresh lower bound at use, allow a target only if `C + 3 ≤ target ≤ L + 1`, with `source ≥ C + 1` when
+   voting, plus the normal slashing checks. Preserve higher floors, exhausted states and the slashing history. Fail
+   closed on uncertain time or overlapping writers.
+4. **Reserve before phase 1.** Check the duty, slot, epoch and coverage, derive the leaf and the contexts locally, and
+   persist the leaf → instance binding crash-safely before releasing any round-1 share. Refuse a leaf bound to
+   another instance.
+5. **Authorise phase 2 against the same reservation.** Check the leaf equals the bound leaf; recompute the signing
+   root from the typed request and check the slot and target match the instance; pass slashing protection; check
+   every listed quorum has `t` members including this operator; verify the leaf's commitment proof against the pinned
+   `cache.hash_tree_root` and `ρ` against `c_e` before releasing any part.
+6. **Persist before output.** Bind the leaf to one root and to stable signer inputs, and persist the leaf and vote
+   changes crash-safely before producing a part. Never release phase 2 for another root at that leaf; of two
+   overlapping calls exactly one root wins. Allow only deterministic retries of identical inputs and further listed
+   quorums. Stop on ambiguous state.
 
-1. The record is ready at its recovery level.
-2. The leaf is in `leaves`, equals the layout formula, and is free in its record, or already bound to this same
-   instance.
-3. The leaf isn't bound to another instance.
-4. `epoch(slot) ≤` trusted clock epoch `+ 1`, and the target is above the boot fence.
-5. Bind leaf → instance durably (fsync), then compute.
+On any refusal the VC submits nothing for the duty and the leaf stays bound.
 
-Phase 1 needs no commitment.
+**Leaf record.** One record per layout partition: a base `b`, a window `b … b + 63` with a used bit and root per
+leaf, and the last (leaf, root). Leaves below the base are closed; a used leaf re-opens only for its own root.
+Slashing protection is separate from the record, and both must pass.
 
-**Before phase 2, in order:**
-
-1. The leaf equals the bound leaf.
-2. The signing root is recomputed from the typed request, the slot and target match the instance, and slashing
-   protection passes.
-3. `c_e` has a verified proof, and `ρ` matches it.
-4. The leaf is free, or used with this same root (a retry, or a further quorum).
-5. Every listed `J` has `t` members, including this operator.
-6. Record (leaf, root, randomizer), mark the leaf used, and fsync the file and its directory. Only then compute.
-
-Two overlapping calls for one leaf: exactly one root wins. On any refusal the VC submits nothing for the duty and the
-leaf stays bound.
-
-**Leaf record.** There is one record per layout partition: a base `b`, then a window `b … b + 63` with a used bit,
-root and randomizer per leaf, then the last (leaf, root). Leaves below the base are closed. A used leaf may re-open
-only for its own root. Slashing protection is separate from the record, and both must pass. The keystore, its record
-and its slashing history move together. At most one instance per share is ever live.
-
-**Restart levels.**
-
-| Level | When | Attestation leaves |
-|---|---|---|
-| 0 | record intact, no restore marked, rollback of the signer's own storage ruled out | resume at once |
-| 1 | restore marked, an EIP-8559 import, or a signer that can't rule out rollback (such as a TEE on host disk) | boot fence |
-| 2 | record lost | boot fence |
-
-Boot fence: with `C` the epoch of the trusted clock's upper bound at boot, the first permitted target is `C + 3`. No
-chain or finality input. A middleware restart needs no VC action. A VC restart while a remote signer keeps running is
-not a signer start.
-
-**Interchange.** Records move as EIP-8559 files (format version `6`, `used_leaf_ranges` per key), with the signer
-stopped.
-- An export covers every closed leaf, every used leaf of the window, every pending binding, and whole partitions
-  that are exhausted or fenced.
-- An import is a union, never a replacement, and puts the signer at level 1.
-- There is one file per share, named per share. `pubkey` is the group key at every operator, so another operator's
-  file in place of your own can miss leaves your share used.
+**Interchange (optional).** Records may move as EIP-8559 files (format version `6`, `used_leaf_ranges` per key), with
+the signer stopped. An import is a union, never a replacement, and is followed by a recovery. There is one file per
+share: `pubkey` is the group key at every operator, so another operator's file can miss leaves your share used.
 
 ## One-Offs in a Cluster
 
