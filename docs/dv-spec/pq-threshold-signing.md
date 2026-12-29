@@ -81,15 +81,23 @@ Each operator holds a threshold keystore for each validator. The lock records, p
 signs the lock. `cache_root` is the SSZ `hash_tree_root` of the public cache, which every operator validates in full
 at the key ceremony.
 
-At import the signer (or the VC, if it holds the share) MUST:
+The middleware is the lock authority. At startup it MUST:
 
-1. take the expected lock hash from the operator's configuration, never from the files or the import request alone,
-   and refuse any other lock;
-2. verify every node's signature over the lock, and refuse a lock not signed by every node unless the operator
+1. verify every node's signature over the lock, and refuse a lock not signed by every node unless the operator
    configured dealer mode explicitly;
-3. refuse a keystore whose `pubkey`, `threshold`, `operators`, `leaves`, `layout`, `vrf` or `cache.hash_tree_root`
-   differs from the lock, or whose `index` doesn't match its seat in the roster;
-4. open the share without the cache, taking commitments by proof only.
+2. refuse keys whose origin doesn't match the configured mode;
+3. serve duties only for keys in the lock.
+
+The signer (or the VC, if it holds the share) pins each key from its own keystore, which its operator's key
+generation wrote after validating the full cache. A keystore and a lock on the same disk are equally trusted. At
+import the signer MUST:
+
+1. refuse a keystore without `cache.hash_tree_root`, or with a layout it doesn't implement;
+2. take `anchor_epoch` from the network's configuration (the post-quantum fork epoch), not from a file;
+3. open the share without the cache, taking commitments by proof only, against its keystore's `cache.hash_tree_root`.
+
+A signer MAY also check its keystore against the lock. If the two roots differ, no proof verifies and the signer
+releases nothing.
 
 ## Leaf Layout `orbit-v0`
 
