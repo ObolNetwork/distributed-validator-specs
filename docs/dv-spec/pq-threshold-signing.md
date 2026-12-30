@@ -223,16 +223,19 @@ The VC never needs the secret keystore.
 
 ## Filling the Upstream Signer Types
 
-| Upstream field | Filled from |
+The upstream threshold extension is optional; a whole-key signer only needs the core `ATTESTATION` type.
+
+| Upstream field (threshold extension) | Filled from |
 |---|---|
-| `PQ_THRESHOLD_RESERVE` entry `instance_type`, `validator_index`, `slot` | the duty |
-| entry `leaf` | the `orbit-v0` formula, computed by the VC |
-| entry `attempts` | `[1, 2, 3]` |
-| reserve `shares` | posted as `randomness_shares`, one string per attempt |
-| `PQ_THRESHOLD_SIGN` `request` | the typed request built from the body the middleware served |
-| `leaf`, `rho`, `quorums` | the `Eth-DV-Selections` entry |
-| commitment proof input | `commitment` and `proof` from the selections result, as `c_e ‖ rows_root ‖ branch` |
-| response `blocks` | packed into `PQ_PARTIAL_V1` in the same order |
+| URL key | the group public key; the signer endpoint and share index come from the public operator mapping |
+| `PQ_THRESHOLD_RESERVE` `instance_type`, `slot` | the duty (one reserve call per duty) |
+| reserve `attempts` | `[1, 2, 3]` |
+| reserve response `leaf` | checked against the `orbit-v0` formula computed by the VC |
+| reserve response `shares` | posted as `randomness_shares`, one string per attempt |
+| `PQ_THRESHOLD_SIGN` attestation | the typed attestation built from the body the middleware served |
+| `rho`, `quorums` | the `Eth-DV-Selections` entry |
+| `commitment_proof` | `commitment` and `proof` from the selections result, as `c_e ‖ rows_root ‖ branch` |
+| sign response `leaf`, `blocks` | leaf checked; blocks packed into `PQ_PARTIAL_V1` in the same order |
 
 ## Safety Requirements
 
