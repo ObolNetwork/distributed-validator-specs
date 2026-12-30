@@ -14,7 +14,7 @@ Scope:
 - Round-1 instances, contexts and quorums
 - Commitment proofs
 - The VC to middleware surface, and the partial signature format
-- Signer requirements: activation, one live history, recovery, reservation, phase 2, persistence
+- Safety requirements, each with its owner: activation, one live history, recovery, reservation, phase 2, persistence
 - One-offs in a cluster
 
 Out of scope:
@@ -58,7 +58,7 @@ Out of scope:
 
 | | DV middleware | VC | Signer |
 |---|---|---|---|
-| Holds | the cluster lock, the public cache, round-1 shares in memory while a duty is in flight | nothing secret if it uses a remote signer | the share, the VRF seed, the leaf record, slashing protection |
+| Holds | the cluster lock, the public cache, round-1 shares in memory while a duty is in flight | nothing secret if it uses a remote signer | the share, the leaf record, slashing protection |
 | Decides | duty data (QBFT), leaf allocation, which quorums to use | when to call, what to forward | whether to sign |
 | Checks | partials, the combined signature | the duty-data root against the header | root, domain, slot, target, leaf, commitment proof, record, slashing history |
 | Talks to | its VC, its peers, the beacon node | the middleware and its signer | its VC only |
@@ -77,27 +77,22 @@ duties. It can't make the cluster sign two messages at one leaf: the other opera
 ## Keys and the Cluster Lock
 
 Each operator holds a threshold keystore for each validator. The lock records, per distributed validator:
-`xmss_pubkey`, `t`, `n`, `leaves`, `layout`, `anchor_epoch`, `vrf_root`, `vrf_slots` and `cache_root`. Every node
-signs the lock. `cache_root` is the SSZ `hash_tree_root` of the public cache, which every operator validates in full
+`xmss_pubkey`, `t`, `n`, `leaves`, `layout`, `anchor_epoch`, `cache_root` and, if the key has one, its VRF root. Every
+node signs the lock, including a lock made by a trusted dealer. `cache_root` is the SSZ `hash_tree_root` of the public cache, which every operator validates in full
 at the key ceremony.
 
 The middleware is the lock authority. At startup it MUST:
 
-1. verify every node's signature over the lock, and refuse a lock not signed by every node unless the operator
-   configured dealer mode explicitly;
-2. refuse keys whose origin doesn't match the configured mode;
+1. verify every node's signature over the lock, and refuse a lock not signed by every node;
+2. refuse keys whose origin doesn't match the configured mode: key generation by default, a dealer only when the
+   operator selected it explicitly;
 3. serve duties only for keys in the lock.
 
 The signer (or the VC, if it holds the share) pins each key from its own keystore, which its operator's key
-generation wrote after validating the full cache. A keystore and a lock on the same disk are equally trusted. At
-import the signer MUST:
-
-1. refuse a keystore without `cache.hash_tree_root`, or with a layout it doesn't implement;
-2. take `anchor_epoch` from the network's configuration (the post-quantum fork epoch), not from a file;
-3. open the share without the cache, taking commitments by proof only, against its keystore's `cache.hash_tree_root`.
-
-A signer MAY also check its keystore against the lock. If the two roots differ, no proof verifies and the signer
-releases nothing.
+generation wrote after validating the full cache. A signer refuses a keystore without `cache.hash_tree_root` or with
+a layout it doesn't implement, takes `anchor_epoch` from the network's configuration (the post-quantum fork epoch),
+and opens the share without the cache. A signer MAY also check its keystore against the lock. If the two roots
+differ, no commitment proof verifies, so no phase-2 part is released.
 
 ## Leaf Layout `orbit-v0`
 
@@ -110,7 +105,6 @@ releases nothing.
 
 - A key signs an epoch's leaf only in epochs where it is in the attesting set. Unused epochs cost leaves, not safety.
 - The VC and the signer compute the attestation leaf themselves, and refuse any other, from anywhere.
-- Alert at 80% of the window.
 
 ## Round-1 Instances and Contexts
 
@@ -159,10 +153,10 @@ A proof is `52 + 32d` bytes: 532 bytes for an eight-week `orbit-v0` key (`d = 15
 upstream witness type `leanxmss_threshold_commitment`: `c_e ‖ rows_root ‖ branch`.
 
 - A verified commitment stays fixed for its leaf.
-- An unsolicited proof grants nothing. A missing proof only delays phase 2 (`WITNESS_REQUIRED`, nothing burned).
+- An unsolicited proof grants nothing. Without a proof, phase 2 can't run.
 - Proofs never travel in headers.
-- A signer that can hold the whole cache, such as a TEE signer, may instead verify the full cache once at import and
-  seal all commitments (about 6.2 MB for three years).
+- A signer MAY instead verify the full cache once at provisioning and keep the commitments sealed (about 6.2 MB for
+  three years); it then needs no proofs.
 
 ## VC to Middleware Surface
 
@@ -176,25 +170,27 @@ shares:
 
 ```
 POST /eth/v1/validator/distributed_validator_selections
-[{"validator_index":"1234","duty":"ATTESTATION","slot":"1205763","leaf_index":"16777313",
+[{"validator_index":"1234","duty":"ATTESTATION","slot":"1205763","leaf_index":"16814896",
   "randomness_shares":["0x<60 B, r=1>","0x<60 B, r=2>","0x<60 B, r=3>"]}]
 ```
 
-`randomness_shares` has exactly `K` entries, attempt `r` at index `r − 1`. An identical repeat of an entry is
-accepted at any time, before or after the decision, and returns the proof: that is how a VC refetches a missing
-proof (at most twice per leaf). After the decision no new shares are taken.
+`randomness_shares` has exactly `K` entries, attempts 1, 2, 3 in that order, attempt `r` at index `r − 1`. To
+refetch a missing proof, the VC replays the identical full entry. The middleware checks the share cutoff and its
+restart eligibility first, so a replay can be refused as late; a late or refused entry still returns the matching
+proof. The proof result is separate from whether the shares were accepted. After the decision no new shares are
+taken.
 
 One result per entry, matched by `validator_index` and `leaf_index`:
 
 ```
-{"validator_index":"1234","leaf_index":"16777313",
+{"validator_index":"1234","leaf_index":"16814896",
  "commitment":"0x<20 B>","proof":{"rows_root":"0x<32 B>","branch":["0x<32 B>", "…"]}}
 ```
 
 **Decided data.** `GET /eth/v1/validator/attestation_data` returns the standard body plus one header:
 
 ```
-Eth-DV-Selections: {"signing_root":"0x<40 B>","selections":[{"validator_index":"1234","leaf_index":"16777313","rho":"0x<20 B>","quorums":["13","7","11"]}]}
+Eth-DV-Selections: {"signing_root":"0x<40 B>","selections":[{"validator_index":"1234","leaf_index":"16814896","rho":"0x<20 B>","quorums":["13","7","11"]}]}
 ```
 
 The VC recomputes the signing root from the body, and treats the whole header as no selection if it differs. The
@@ -220,56 +216,78 @@ signature:
 
 If the blocks don't fit in one partial, the VC sends the rest in supplementary partials right after.
 
+**Signer discovery for a keyless VC.** A VC that calls a remote signer needs the operator's zero-based share index to
+pack the partial and check the listed quorums, and it can't infer that from the group key. The operator provisions a
+public mapping of each group key to its signer endpoint and share index. For the devnet, `t` and `n` are fixed (3-of-4).
+The VC never needs the secret keystore.
+
 ## Filling the Upstream Signer Types
 
 | Upstream field | Filled from |
 |---|---|
 | `PQ_THRESHOLD_RESERVE` entry `instance_type`, `validator_index`, `slot` | the duty |
 | entry `leaf` | the `orbit-v0` formula, computed by the VC |
-| entry `attempts` | `[0, 1, 2, 3]`, or `[0]` for a round-0 refetch |
+| entry `attempts` | `[1, 2, 3]` |
 | reserve `shares` | posted as `randomness_shares`, one string per attempt |
 | `PQ_THRESHOLD_SIGN` `request` | the typed request built from the body the middleware served |
 | `leaf`, `rho`, `quorums` | the `Eth-DV-Selections` entry |
-| `witness` | `commitment` and `proof` from the selections result |
+| commitment proof input | `commitment` and `proof` from the selections result, as `c_e ‖ rows_root ‖ branch` |
 | response `blocks` | packed into `PQ_PARTIAL_V1` in the same order |
 
-## Signer Requirements
+## Safety Requirements
 
-These bind whichever component holds the share: the VC, or a remote signer it calls with the upstream types. Where
-this page and the upstream remote-signing API restate the same rule (the round-1 context, the order of the phase-2
-checks), the upstream text is normative and this page adds only the DV-specific values. A signer MUST:
+Each safety outcome appears once, with the component that enforces it. MUST marks a property a test can check.
+"Signer" means whichever component holds the share: the VC, or a remote signer it calls with the upstream types. Where
+this page and the upstream remote-signing API restate a rule (the round-1 context, the order of the phase-2 checks),
+the upstream text is normative and this page adds only the DV values.
 
-1. **Activate only approved shares.** Load only keystores its operator's key generation published after the lock was
-   agreed, or an import verified against a lock signed by every node. Enforce the network and signing domain, the
-   threshold shape, the operator index, the key, its ranges, the layout, the anchor epoch and the keystore's
-   `cache.hash_tree_root`. Check the decrypted share. Accept no pin from a caller.
-2. **Own one live history per share.** Keep the share and its records out of the middleware's reach. Run at most one
-   live copy of a share, and establish that any previous writer has stopped before taking over. Refuse raw-root
-   requests and duty classes the profile doesn't enable. The keystore, its leaf record and its slashing history move
-   together.
-3. **Recover before either phase.** Unless it can establish continuity of all its state and exclusive ownership,
-   every start is a recovery; file integrity, a lock file or a missing restore marker don't establish freshness.
-   Never re-initialise a lost history. In recovery, with `C` from a fresh trusted upper time bound at boot and `L`
-   from a fresh lower bound at use, allow a target only if `C + 3 ≤ target ≤ L + 1`, with `source ≥ C + 1` when
-   voting, plus the normal slashing checks. Preserve higher floors, exhausted states and the slashing history. Fail
-   closed on uncertain time or overlapping writers.
-4. **Reserve before phase 1.** Check the duty, slot, epoch and coverage, derive the leaf and the contexts locally, and
-   persist the leaf → instance binding crash-safely before releasing any round-1 share. Refuse a leaf bound to
-   another instance.
-5. **Authorise phase 2 against the same reservation.** Check the leaf equals the bound leaf; recompute the signing
-   root from the typed request and check the slot and target match the instance; pass slashing protection; check
-   every listed quorum has `t` members including this operator; verify the leaf's commitment proof against the pinned
-   `cache.hash_tree_root` and `ρ` against `c_e` before releasing any part.
-6. **Persist before output.** Bind the leaf to one root and to stable signer inputs, and persist the leaf and vote
-   changes crash-safely before producing a part. Never release phase 2 for another root at that leaf; of two
-   overlapping calls exactly one root wins. Allow only deterministic retries of identical inputs and further listed
-   quorums. Stop on ambiguous state.
+1. **Approved shares.**
+   - The signer MUST check the decrypted share against the keystore's clear fields and enforce the shape, the operator
+     index, the key, its ranges, the layout, the network and signing domain, the anchor epoch and the authenticated
+     cache root. It MUST refuse any of these supplied by a request.
+   - The provisioner (the tool that produced or approved the share) activates a share only after the lock is agreed,
+     or after verifying an import against a lock signed by every node.
+   - The middleware verifies the lock, its signatures, the origin and the membership (above).
+2. **One live history per share.**
+   - The signer MUST serialise access per share, keep one authoritative state, and refuse raw-root requests and duty
+     classes the profile doesn't enable.
+   - The operator keeps the share out of the middleware's reach, runs one live copy, and retires any previous writer,
+     including a resumed VM, before a takeover. A local file lock can't prove that globally.
+3. **Recovery.**
+   - With lookahead one, the signer MUST cap every target at `L + 1` on every run, including a continuous one, so a
+     later recovery can bound what was used.
+   - On a start where it can't establish continuity of its state and exclusive ownership, it MUST allow a target only
+     if `C + 3 ≤ target ≤ L + 1`, with `source ≥ C + 1` when voting, and any higher existing restriction. `C` and `L`
+     are epochs from a fresh upper time bound at boot and a fresh lower bound at use.
+   - It MUST never initialise over unknown history, MUST preserve higher floors, exhausted states and the slashing
+     history, MUST treat an imported history as a lower bound, and MUST refuse on uncertain time.
+   - A signer that can't recover stays locked until it is safely reprovisioned.
+   - The operator provides trustworthy time and ownership. The middleware has its own consensus restart barrier.
+4. **Reservation.**
+   - The signer MUST derive the covered leaf and the contexts itself, check the slot and epoch, and persist the
+     leaf → instance binding before returning any round-1 share. It MUST refuse a leaf bound to another instance.
+     Repeats of the same request are deterministic.
+   - The VC obtains the duty assignment and maps validators to keys. The middleware checks incoming entries and
+     releases shares only when eligible.
+5. **Phase-2 authorisation.**
+   - The signer MUST match the reservation, the typed object, the slot, the target, the domain and slashing
+     protection, MUST check that every listed quorum has `t` members including this operator, and MUST verify the
+     leaf's commitment (by proof, or sealed) and `ρ` against `c_e` before releasing any part. No phase-2 part is
+     released on a failed commitment check.
+   - The VC checks the body against the header's root, and the correlation of the returned blocks. The middleware
+     decides the data, selects quorums, serves proofs and combines.
+6. **Persistence.**
+   - The signer MUST commit one root, stable retry inputs and vote protection crash-safely before any output. At most
+     one distinct root can win at a leaf; two concurrent calls may both fail. It MUST refuse on ambiguous state.
+     Retries of identical inputs, and further listed quorums, are deterministic.
+   - The VC submits only successful results.
 
-On any refusal the VC submits nothing for the duty and the leaf stays bound.
+A refusal preserves the signer's prior state. A request rejected before reservation creates no binding.
 
-**Leaf record.** One record per layout partition: a base `b`, a window `b … b + 63` with a used bit and root per
-leaf, and the last (leaf, root). Leaves below the base are closed; a used leaf re-opens only for its own root.
-Slashing protection is separate from the record, and both must pass.
+**Leaf record (illustrative).** tlxmss keeps one record per layout partition: a base `b`, a window `b … b + 63` with a
+used bit and root per leaf, and the last (leaf, root). Leaves below the base are closed; a used leaf re-opens only for
+its own root. Slashing protection is separate from the record, and both must pass. Other designs are fine if they
+meet the requirements above.
 
 **Interchange (optional).** Records may move as EIP-8559 files (format version `6`, `used_leaf_ranges` per key), with
 the signer stopped. An import is a union, never a replacement, and is followed by a recovery. There is one file per
@@ -279,7 +297,8 @@ share: `pubkey` is the group key at every operator, so another operator's file c
 
 The proof of possession, the deposit binding and the exit are signed in a short cluster ceremony, or offline, never
 on the duty path. Their `ρ` is formed at key generation, because a one-off leaf's message is fixed by its kind. Cold
-signing is then a single pass. Each ceremony writes an EIP-8559 file per share covering the leaves it signed. The
+signing is then a single pass. A ceremony may write an EIP-8559 file per share covering the leaves it signed; this
+is offline tooling, outside online conformance. The
 deposit binding and the exit have no consensus-layer consumer yet, so tools treat them as conditional.
 
 ## Conformance Vectors (To Come)
