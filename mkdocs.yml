@@ -77,6 +77,8 @@ nav:
       - Partial Signature Exchange: dv-spec/parsigex.md
       - Signature Aggregation: dv-spec/sigagg.md
       - Beacon Broadcast: dv-spec/broadcast.md
+  - Post-Quantum (Draft):
+      - Threshold Signing Profile: dv-spec/pq-threshold-signing.md
   - Cluster Coordination:
       - Priority: dv-spec/priority.md
       - InfoSync: dv-spec/infosync.md
